@@ -1,7 +1,7 @@
 // Reads AGY quota for every agy-profile account and keeps it in storage for the panel and the
 // status bar. Orca runs this worker on the computer that runs the Orca app; in `auto` mode it
-// prefers opening a background Orca terminal in a matching remote workspace and falls back to
-// `ssh` when `sshTarget` is configured.
+// automatically checks (1) remote workspaces in `workspace.list`, (2) paired Remote Orca Servers
+// (`orca environment list`), and (3) `sshTarget` over local `ssh`.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { STATE_KEY, type PanelOptions, type QuotaState, type TransportMode } from './protocol.ts'
 import {
@@ -11,9 +11,13 @@ import {
   FRAME_BEGIN,
   FRAME_END,
   lowestRemaining,
+  pickPairedWorktree,
   pickWorkspace,
   profileHeadroom,
+  sortPairedEnvironments,
   stripAnsi,
+  type PairedEnvironmentRow,
+  type PairedWorktreeRow,
   type Report,
   type WorkspaceRow
 } from './usage.ts'
@@ -34,14 +38,20 @@ const EMPTY: QuotaState = {
 
 type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void
 
+export type OrcaCliRunner = (
+  args: readonly string[],
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+) => Promise<unknown>
+
 export interface WorkerDeps {
   pollMs?: number
   readTimeoutMs?: number
   autoRefresh?: boolean
+  orcaCli?: OrcaCliRunner | false
   execFile?: (
     file: string,
     args: readonly string[],
-    options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal },
+    options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv },
     callback: ExecCallback
   ) => unknown
   exec?: (
@@ -49,6 +59,12 @@ export interface WorkerDeps {
     options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal },
     callback: ExecCallback
   ) => unknown
+}
+
+interface OrcaCliCandidate {
+  file: string
+  prefixArgs: readonly string[]
+  env: NodeJS.ProcessEnv
 }
 
 function isPluginCheckEnv(): boolean {
@@ -179,6 +195,324 @@ async function listWorkspaces(orca: OrcaWorkerApi): Promise<WorkspaceRow[]> {
   }))
 }
 
+async function buildOrcaCliCandidates(): Promise<OrcaCliCandidate[]> {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const home = os.homedir()
+  const isWin = process.platform === 'win32'
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+  delete cleanEnv.ELECTRON_RUN_AS_NODE
+  delete cleanEnv.NODE_OPTIONS
+  delete cleanEnv.NODE_REPL_EXTERNAL_MODULE
+  delete cleanEnv.ORCA_PLUGIN_CHECK_PANELS
+  delete cleanEnv.ORCA_ENVIRONMENT
+  delete cleanEnv.ORCA_PAIRING_CODE
+  delete cleanEnv.ORCA_TERMINAL_HANDLE
+
+  if (!isWin) {
+    const extraDirs = [
+      path.join(home, '.orca', 'cli', 'bin'),
+      path.join(home, '.local', 'bin'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin'
+    ]
+    const currentPath = cleanEnv.PATH ?? ''
+    cleanEnv.PATH = [...extraDirs, ...(currentPath ? [currentPath] : [])].join(path.delimiter)
+  }
+
+  const candidates: OrcaCliCandidate[] = []
+  const envCmd = process.env.ORCA_CLI_COMMAND?.trim()
+  if (envCmd) {
+    candidates.push({ file: envCmd, prefixArgs: [], env: cleanEnv })
+  }
+
+  const binNames = isWin ? ['orca.cmd', 'orca.exe'] : ['orca']
+  const candidateDirs = isWin
+    ? [
+        path.join(home, '.orca', 'cli', 'bin'),
+        ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin')] : [])
+      ]
+    : [
+        path.join(home, '.orca', 'cli', 'bin'),
+        path.join(home, '.local', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/Applications/Orca.app/Contents/Resources/bin',
+        path.join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin')
+      ]
+
+  for (const dir of candidateDirs) {
+    for (const name of binNames) {
+      const full = path.join(dir, name)
+      if (fs.existsSync(full)) {
+        candidates.push({ file: full, prefixArgs: [], env: cleanEnv })
+      }
+    }
+  }
+
+  // Packaged Orca Desktop always bundles `out/cli/index.js` inside `app.asar`, even if the user
+  // has not installed `orca` into `/usr/local/bin`.
+  const electronPairs: Array<{ exec: string; resources: string }> = []
+  const resourcesPath = (process as { resourcesPath?: unknown }).resourcesPath
+  if (typeof resourcesPath === 'string' && resourcesPath) {
+    electronPairs.push({ exec: process.execPath, resources: resourcesPath })
+  }
+  if (process.platform === 'darwin') {
+    electronPairs.push(
+      { exec: '/Applications/Orca.app/Contents/MacOS/Orca', resources: '/Applications/Orca.app/Contents/Resources' },
+      {
+        exec: path.join(home, 'Applications', 'Orca.app', 'Contents', 'MacOS', 'Orca'),
+        resources: path.join(home, 'Applications', 'Orca.app', 'Contents', 'Resources')
+      }
+    )
+  }
+  for (const pair of electronPairs) {
+    const asarBundle = path.join(pair.resources, 'app.asar')
+    const unpackedDir = path.join(pair.resources, 'app', 'out', 'cli', 'index.js')
+    if (fs.existsSync(pair.exec) && fs.existsSync(asarBundle)) {
+      candidates.push({
+        file: pair.exec,
+        prefixArgs: [path.join(asarBundle, 'out', 'cli', 'index.js')],
+        env: { ...cleanEnv, ELECTRON_RUN_AS_NODE: '1' }
+      })
+    } else if (fs.existsSync(pair.exec) && fs.existsSync(unpackedDir)) {
+      candidates.push({
+        file: pair.exec,
+        prefixArgs: [unpackedDir],
+        env: { ...cleanEnv, ELECTRON_RUN_AS_NODE: '1' }
+      })
+    }
+  }
+
+  if (process.platform === 'linux') {
+    candidates.push({ file: 'orca-ide', prefixArgs: [], env: cleanEnv })
+  }
+  candidates.push({ file: isWin ? 'orca.exe' : 'orca', prefixArgs: [], env: cleanEnv })
+  return candidates
+}
+
+function createDefaultOrcaCliRunner(): OrcaCliRunner {
+  let cachedCandidate: OrcaCliCandidate | null = null
+  return async (args, options = {}) => {
+    const { execFile } = await import('node:child_process')
+    const candidates = cachedCandidate ? [cachedCandidate] : await buildOrcaCliCandidates()
+    let lastSpawnError: unknown = null
+
+    for (const candidate of candidates) {
+      try {
+        const stdout = await new Promise<string>((resolve, reject) => {
+          execFile(
+            candidate.file,
+            [...candidate.prefixArgs, ...args],
+            {
+              timeout: options.timeoutMs ?? 15_000,
+              maxBuffer: 4 * 1024 * 1024,
+              signal: options.signal,
+              env: candidate.env
+            },
+            (error, out, errOut) => {
+              const code = (error as NodeJS.ErrnoException | null)?.code
+              if (error && (code === 'ENOENT' || code === 'EACCES')) {
+                reject(error)
+                return
+              }
+              const trimmed = (out || '').trim()
+              if (trimmed.startsWith('{')) {
+                resolve(trimmed)
+                return
+              }
+              if (error) {
+                const detail = stripAnsi(errOut || out || '').trim()
+                reject(new Error(detail || error.message))
+                return
+              }
+              resolve(trimmed)
+            }
+          )
+        })
+        const parsed = JSON.parse(stdout) as { ok?: boolean; error?: { code?: string; message?: string } }
+        cachedCandidate = candidate
+        if (parsed && parsed.ok === false) {
+          const rpcErr = new Error(parsed.error?.message || 'Orca CLI 请求失败') as Error & { code?: string }
+          rpcErr.code = parsed.error?.code
+          throw rpcErr
+        }
+        return parsed
+      } catch (err) {
+        if (options.signal?.aborted) throw abortError()
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code === 'ENOENT' || code === 'EACCES') {
+          lastSpawnError = err
+          continue
+        }
+        throw err
+      }
+    }
+    const notFound = new Error(message(lastSpawnError ?? '找不到 Orca CLI')) as NodeJS.ErrnoException
+    notFound.code = 'ENOENT'
+    throw notFound
+  }
+}
+
+type PairedLookupResult =
+  | { kind: 'ok'; report: Report; source: string }
+  | { kind: 'none' }
+  | { kind: 'failed'; error: Error }
+
+/**
+ * Discovers saved Paired Remote Orca Servers (`Settings -> Remote Orca Servers`) via Orca's own
+ * CLI and reads quota in a background server terminal without requiring manual `sshTarget` setup.
+ */
+export async function readViaPairedEnvironment(
+  options: PanelOptions,
+  signal?: AbortSignal,
+  activeCleanups: Set<() => Promise<void>> = new Set(),
+  deps: WorkerDeps = {},
+  defaultRunner?: OrcaCliRunner
+): Promise<PairedLookupResult> {
+  if (deps.orcaCli === false) return { kind: 'none' }
+  if (!deps.orcaCli && (deps.execFile || deps.exec)) return { kind: 'none' }
+  const runOrca = typeof deps.orcaCli === 'function' ? deps.orcaCli : (defaultRunner ?? createDefaultOrcaCliRunner())
+
+  if (signal?.aborted) throw abortError()
+  let envListPayload: { result?: { environments?: PairedEnvironmentRow[] } } | null = null
+  try {
+    envListPayload = (await runOrca(['environment', 'list', '--json'], { timeoutMs: 8_000, signal })) as {
+      result?: { environments?: PairedEnvironmentRow[] }
+    } | null
+  } catch (err) {
+    if (signal?.aborted) throw abortError()
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT' || code === 'EACCES') return { kind: 'none' }
+    return { kind: 'none' }
+  }
+
+  const rawEnvs = Array.isArray(envListPayload?.result?.environments) ? envListPayload.result.environments : []
+  const environments = sortPairedEnvironments(rawEnvs, options.workspaceMatch)
+  if (environments.length === 0) return { kind: 'none' }
+
+  const pollMs = deps.pollMs ?? POLL_MS
+  const readTimeoutMs = deps.readTimeoutMs ?? READ_TIMEOUT_MS
+  const errors: string[] = []
+
+  for (let envIndex = 0; envIndex < environments.length; envIndex++) {
+    const env = environments[envIndex]
+    if (signal?.aborted) throw abortError()
+
+    let worktrees: PairedWorktreeRow[] = []
+    try {
+      const wtPayload = (await runOrca(
+        ['worktree', 'list', '--environment', env.id, '--limit', '50', '--json'],
+        { timeoutMs: 10_000, signal }
+      )) as { result?: { worktrees?: PairedWorktreeRow[] } } | null
+      worktrees = Array.isArray(wtPayload?.result?.worktrees) ? wtPayload.result.worktrees : []
+    } catch (err) {
+      if (signal?.aborted) throw abortError()
+      errors.push(`${env.name || env.id}：${message(err)}`)
+      continue
+    }
+
+    const worktree = pickPairedWorktree(env, worktrees, options.workspaceMatch)
+    if (!worktree) continue
+
+    const selector = worktree.identity?.key ? `identity:${worktree.identity.key}` : `id:${worktree.id}`
+    const label = `${env.name || env.id} · ${worktree.displayName || worktree.path || worktree.id}`
+    let handle = ''
+    try {
+      const created = (await runOrca(
+        [
+          'terminal',
+          'create',
+          '--environment',
+          env.id,
+          '--worktree',
+          selector,
+          '--title',
+          'AGY 额度查询',
+          '--command',
+          buildTerminalCommand(options.command, worktree.path ?? ''),
+          '--json'
+        ],
+        { timeoutMs: 15_000, signal }
+      )) as { result?: { terminal?: { handle?: string } } } | null
+      handle = typeof created?.result?.terminal?.handle === 'string' ? created.result.terminal.handle : ''
+      if (!handle) {
+        throw new Error('远端服务器未返回有效的后台终端句柄。')
+      }
+    } catch (err) {
+      if (signal?.aborted) throw abortError()
+      errors.push(`${label}：${message(err)}`)
+      continue
+    }
+
+    const closeRemote = () =>
+      runOrca(['terminal', 'close', '--environment', env.id, '--terminal', handle, '--tab', '--json'], {
+        timeoutMs: 8_000
+      }).then(
+        () => undefined,
+        () => undefined
+      )
+    activeCleanups.add(closeRemote)
+
+    let lastLines: string[] = []
+    let tryNextServer = false
+    try {
+      const deadline = Date.now() + readTimeoutMs
+      while (Date.now() < deadline) {
+        await sleep(pollMs, signal)
+        if (signal?.aborted) throw abortError()
+        const readPayload = (await runOrca(
+          ['terminal', 'read', '--environment', env.id, '--terminal', handle, '--limit', '2000', '--json'],
+          { timeoutMs: 10_000, signal }
+        )) as { result?: { terminal?: { status?: string; tail?: string[] } } } | null
+        const lines = Array.isArray(readPayload?.result?.terminal?.tail) ? readPayload.result.terminal.tail : []
+        const status = readPayload?.result?.terminal?.status
+        lastLines = lines
+
+        const report = decodeFramed(lines)
+        if (report) return { kind: 'ok', report, source: label }
+
+        const exitCode = extractExitCode(lines)
+        if (exitCode !== null || status === 'exited') {
+          const decodedReport = decodeOutput(stripAnsi(lines.join('\n')))
+          if (decodedReport) return { kind: 'ok', report: decodedReport, source: label }
+          const tail = sanitizeTerminalTail(lines)
+          const errText =
+            exitCode === 0
+              ? `命令已结束但未输出有效的额度结果${tail ? `：${tail}` : '。'}`
+              : exitCode !== null
+                ? `命令执行失败（退出码 ${exitCode}）${tail ? `：${tail}` : '。'}`
+                : `后台终端已退出但未输出有效的额度结果${tail ? `：${tail}` : '。'}`
+          if (!options.workspaceMatch && exitCode === 127 && envIndex < environments.length - 1) {
+            errors.push(`${label}：${errText}`)
+            tryNextServer = true
+            break
+          }
+          return { kind: 'failed', error: new Error(`${label}：${errText}`) }
+        }
+      }
+      if (!tryNextServer) {
+        const tail = sanitizeTerminalTail(lastLines)
+        return {
+          kind: 'failed',
+          error: new Error(
+            `${label}：“${options.command}”在 ${Math.round(readTimeoutMs / 1000)} 秒内没有输出额度结果${tail ? `：${tail}` : '。'}`
+          )
+        }
+      }
+    } finally {
+      activeCleanups.delete(closeRemote)
+      await closeRemote()
+    }
+  }
+
+  if (errors.length > 0) {
+    return { kind: 'failed', error: new Error(`已配对远程服务器读取失败（${errors.join('；')}）`) }
+  }
+  return { kind: 'none' }
+}
+
 async function readViaTerminalWithWorkspace(
   orca: OrcaWorkerApi,
   workspace: WorkspaceRow,
@@ -239,18 +573,27 @@ export async function readViaTerminal(
   options: PanelOptions,
   signal?: AbortSignal,
   activeTerminals: Set<string> = new Set(),
-  deps: WorkerDeps = {}
+  deps: WorkerDeps = {},
+  activeCleanups: Set<() => Promise<void>> = new Set(),
+  defaultRunner?: OrcaCliRunner
 ): Promise<{ report: Report; source: string }> {
   const rows = await listWorkspaces(orca)
   const workspace = pickWorkspace(rows, options.workspaceMatch)
-  if (!workspace) {
-    throw new Error(
-      options.workspaceMatch
-        ? `没有名称、路径或主机包含“${options.workspaceMatch}”的工作区。`
-        : '没有找到远程主机上的工作区：请在插件设置里填写“工作区匹配”。'
-    )
+  if (workspace) {
+    return readViaTerminalWithWorkspace(orca, workspace, options, signal, activeTerminals, deps)
   }
-  return readViaTerminalWithWorkspace(orca, workspace, options, signal, activeTerminals, deps)
+  const paired = await readViaPairedEnvironment(options, signal, activeCleanups, deps, defaultRunner)
+  if (paired.kind === 'ok') {
+    return { report: paired.report, source: paired.source }
+  }
+  if (paired.kind === 'failed') {
+    throw paired.error
+  }
+  throw new Error(
+    options.workspaceMatch
+      ? `没有名称、路径或主机包含“${options.workspaceMatch}”的工作区。`
+      : '没有找到远程主机上的工作区：请在插件设置里填写“工作区匹配”。'
+  )
 }
 
 /** Runs the command over SSH directly from the Orca Desktop host without shell interpolation. */
@@ -344,11 +687,13 @@ export function statusFor(state: QuotaState, warnBelow: number) {
 
 export function createQuotaWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const shouldAutoRefresh = deps.autoRefresh ?? !isPluginCheckEnv()
+  const defaultOrcaCliRunner = createDefaultOrcaCliRunner()
   let inFlight: Promise<QuotaState> | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let deactivated = false
   const activeControllers = new Set<AbortController>()
   const activeTerminals = new Set<string>()
+  const activeCleanups = new Set<() => Promise<void>>()
 
   async function loadState(): Promise<QuotaState> {
     const stored = (await orca.storage.get(STATE_KEY)) as QuotaState | null
@@ -373,10 +718,11 @@ export function createQuotaWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       return readViaCommand(options, signal, deps)
     }
     if (options.transport === 'orca-terminal') {
-      return readViaTerminal(orca, options, signal, activeTerminals, deps)
+      return readViaTerminal(orca, options, signal, activeTerminals, deps, activeCleanups, defaultOrcaCliRunner)
     }
 
-    // auto mode: prefer a matching remote workspace terminal, then fall back to sshTarget.
+    // auto mode: (1) matching remote workspace in workspace.list, (2) paired Remote Orca Servers
+    // (`orca environment list`), then (3) sshTarget fallback.
     if (canUseTerminal(orca)) {
       const rows = await listWorkspaces(orca)
       const workspace = pickWorkspace(rows, options.workspaceMatch)
@@ -384,13 +730,24 @@ export function createQuotaWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
         return readViaTerminalWithWorkspace(orca, workspace, options, signal, activeTerminals, deps)
       }
     }
+
+    const paired = await readViaPairedEnvironment(options, signal, activeCleanups, deps, defaultOrcaCliRunner)
+    if (paired.kind === 'ok') {
+      return { report: paired.report, source: paired.source }
+    }
+
     if (options.sshTarget) {
       return readViaSsh(options, signal, deps)
     }
+
+    if (paired.kind === 'failed') {
+      throw paired.error
+    }
+
     throw new Error(
       options.workspaceMatch
-        ? `没有找到包含“${options.workspaceMatch}”的工作区，且未配置 SSH 目标主机（sshTarget）。请调整“工作区匹配”或填写“SSH 目标主机”。`
-        : '没有找到远程主机上的工作区，且未配置 SSH 目标主机（sshTarget）。请在 Orca 打开服务器工作区，或在设置里填写“SSH 目标主机”以改用 SSH。'
+        ? `没有找到包含“${options.workspaceMatch}”的工作区或配对远程服务器，且未配置 SSH 目标主机（sshTarget）。`
+        : '没有找到远程工作区或已配对的远程 Orca 服务器，且未配置 SSH 目标主机（sshTarget）。请在 Orca 配对远程服务器，或在设置里填写“SSH 目标主机”。'
     )
   }
 
@@ -514,9 +871,12 @@ export function createQuotaWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
       }
       const terminalIds = [...activeTerminals]
       activeTerminals.clear()
-      await Promise.all(
-        terminalIds.map((terminalId) => orca.host.call('terminal.close', { terminalId }).catch(() => undefined))
-      )
+      const cleanups = [...activeCleanups]
+      activeCleanups.clear()
+      await Promise.all([
+        ...terminalIds.map((terminalId) => orca.host.call('terminal.close', { terminalId }).catch(() => undefined)),
+        ...cleanups.map((fn) => fn().catch(() => undefined))
+      ])
       await inFlight?.catch(() => undefined)
     }
   }

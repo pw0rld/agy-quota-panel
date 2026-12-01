@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agy-quota-panel",
   "name": "AGY 额度",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "侧边栏显示服务器上每个 agy-profile 账号的剩余额度和重置时间，状态栏显示概要。",
   "engines": {
     "orca": ">=1.4.259"
@@ -39,7 +39,7 @@
       {
         "key": "transport",
         "title": "读取方式",
-        "description": "自动：优先在 Orca 远程工作区里开后台终端，找不到远程工作区且填了 SSH 目标主机时改用 SSH。Orca 终端：在服务器工作区里开后台终端。SSH：在运行 Orca 的电脑上通过 ssh 目标主机执行命令。本机命令：直接在运行 Orca 的电脑上执行自定义命令。",
+        "description": "自动：自动识别 Orca 远程工作区或已配对的远程 Orca 服务器（Remote Orca Servers），若均无且填了 SSH 目标主机则改用 SSH。Orca 终端：使用远程工作区或已配对服务器的后台终端。SSH：在运行 Orca 的电脑上通过 ssh 目标主机执行命令。本机命令：直接在运行 Orca 的电脑上执行自定义命令。",
         "type": "string",
         "default": "auto",
         "enum": ["auto", "orca-terminal", "ssh", "local-command"],

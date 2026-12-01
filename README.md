@@ -20,7 +20,7 @@
 - **数据来源**：服务器上的 `agy-usage`（同目录）。它对每个账号运行 `agy -p /usage --output-format json`（带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）。`/usage` 是查询命令，不发模型提示，也不消耗额度。
 - **插件后台（`src/worker.ts`）运行位置**：在**运行 Orca 桌面应用的电脑**上的独立 Node.js 进程中运行；无界面 Orca 服务器（`orcad`）不运行插件后台或状态栏。
 - **4 种读取方式（`transport` 设置）**：
-  1. `auto`（默认）：优先通过 Orca 的 `workspace.list` + `terminal.create` 在匹配的远程工作区宿主机上开后台终端运行命令（未填「工作区匹配」时优先选择 `ssh:` 工作区，其次 `runtime:` 工作区）；如果当前没有远程工作区，但配置了「SSH 目标主机」（`sshTarget`），则自动回退到本机 `ssh`。
+  1. `auto`（默认，零配置）：依次自动识别（a）本机 Orca `workspace.list` 里的 `ssh:` / `runtime:` 远程工作区；（b）Orca 已配对的远程服务器（Settings → Remote Orca Servers，通过本机 Orca CLI 自动发现服务器与最近活跃工作区并在远端后台终端运行）；如果均未找到但配置了「SSH 目标主机」（`sshTarget`），则回退到本机 `ssh`。
   2. `orca-terminal`：在 Orca 指定的远程或本地工作区（填「工作区匹配」可显式匹配本地工作区）里开后台终端，自动注入 `PATH="$HOME/.local/bin:$PATH"` 与退出码标记 `@@AGY-USAGE-EXIT:<code>@@`（命令失败时立即中止，不必等 90 秒超时），读取最多 2000 行输出并提取 `--framed` base64 报告后关闭终端。
   3. `ssh`：在 Orca 桌面端直接通过 `execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', sshTarget, ...])` 连接目标主机执行，避免交互式密码提示卡死或 shell 注入。
   4. `local-command`：直接在 Orca 桌面端 shell 执行自定义命令。

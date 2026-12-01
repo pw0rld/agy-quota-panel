@@ -46,6 +46,25 @@ export interface WorkspaceRow {
   hostId: string | null
 }
 
+export interface PairedEnvironmentRow {
+  id: string
+  name?: string | null
+  lastUsedAt?: number | null
+  updatedAt?: number | null
+  createdAt?: number | null
+}
+
+export interface PairedWorktreeRow {
+  id: string
+  identity?: { key?: string | null } | null
+  displayName?: string | null
+  path?: string | null
+  branch?: string | null
+  isArchived?: boolean
+  lastActivityAt?: number | null
+  sortOrder?: number | null
+}
+
 const KNOWN_ERROR_KINDS = new Set<ErrorKind>([
   'signed_out',
   'timeout',
@@ -233,6 +252,60 @@ export function pickWorkspace(rows: readonly WorkspaceRow[], match: string): Wor
     remote.find((row) => row.hostId?.startsWith('runtime:')) ??
     remote[0] ??
     null
+  )
+}
+
+/**
+ * Orders saved paired Remote Orca Servers (`orca environment list`) so environments matching
+ * `match` come first, then most recently used.
+ */
+export function sortPairedEnvironments(
+  environments: readonly PairedEnvironmentRow[],
+  match = ''
+): PairedEnvironmentRow[] {
+  const needle = match.trim().toLowerCase()
+  const recency = (env: PairedEnvironmentRow) => env.lastUsedAt ?? env.updatedAt ?? env.createdAt ?? 0
+  const matchesEnv = (env: PairedEnvironmentRow) =>
+    Boolean(needle) && [env.name ?? '', env.id].some((field) => field.toLowerCase().includes(needle))
+  return [...environments]
+    .filter((env) => typeof env?.id === 'string' && env.id.trim().length > 0)
+    .sort((a, b) => {
+      const aMatch = matchesEnv(a) ? 1 : 0
+      const bMatch = matchesEnv(b) ? 1 : 0
+      if (aMatch !== bMatch) return bMatch - aMatch
+      return recency(b) - recency(a)
+    })
+}
+
+/**
+ * Picks the best worktree on a paired Remote Orca Server: filters by `match` (checking server
+ * name/id as well as worktree name/path/branch), prefers non-archived worktrees, and picks the
+ * most recently active one.
+ */
+export function pickPairedWorktree(
+  env: PairedEnvironmentRow,
+  worktrees: readonly PairedWorktreeRow[],
+  match = ''
+): PairedWorktreeRow | null {
+  const needle = match.trim().toLowerCase()
+  const valid = worktrees.filter((wt) => typeof wt?.id === 'string' && wt.id.trim().length > 0)
+  const filtered = needle
+    ? valid.filter((wt) =>
+        [env.name ?? '', env.id, wt.displayName ?? '', wt.path ?? '', wt.branch ?? ''].some((field) =>
+          field.toLowerCase().includes(needle)
+        )
+      )
+    : valid
+  if (filtered.length === 0) return null
+  return (
+    [...filtered].sort((a, b) => {
+      const aActive = a.isArchived ? 0 : 1
+      const bActive = b.isArchived ? 0 : 1
+      if (aActive !== bActive) return bActive - aActive
+      const aTime = a.lastActivityAt ?? a.sortOrder ?? 0
+      const bTime = b.lastActivityAt ?? b.sortOrder ?? 0
+      return bTime - aTime
+    })[0] ?? null
   )
 }
 

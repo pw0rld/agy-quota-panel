@@ -8,9 +8,11 @@ import {
   FRAME_BEGIN,
   FRAME_END,
   lowestRemaining,
+  pickPairedWorktree,
   pickWorkspace,
   profileHeadroom,
   type Report,
+  sortPairedEnvironments,
   stripAnsi,
   toneFor
 } from './usage.ts'
@@ -148,4 +150,27 @@ test('summaries pick the lowest bucket and each profile weekly headroom', () => 
   assert.equal(toneFor(0, 20), 'danger')
   assert.equal(toneFor(10, 20), 'warning')
   assert.equal(toneFor(50, 20), 'success')
+})
+
+test('sorts paired environments by match and recency and picks active non-archived worktree', () => {
+  const envs = [
+    { id: 'env-old', name: 'old-box', lastUsedAt: 100 },
+    { id: 'env-recent', name: 'main-srv', lastUsedAt: 500 },
+    { id: 'env-target', name: 'gpu-srv', updatedAt: 200 }
+  ]
+  assert.deepEqual(
+    sortPairedEnvironments(envs).map((e) => e.id),
+    ['env-recent', 'env-target', 'env-old']
+  )
+  assert.equal(sortPairedEnvironments(envs, 'gpu')[0]?.id, 'env-target')
+
+  const worktrees = [
+    { id: 'wt-arch', displayName: 'archived-new', path: '/srv/arch', isArchived: true, lastActivityAt: 9999 },
+    { id: 'wt-1', displayName: 'master', path: '/srv/master', isArchived: false, lastActivityAt: 200 },
+    { id: 'wt-2', displayName: 'otherwork', path: '/srv/otherwork', isArchived: false, lastActivityAt: 800 }
+  ]
+  assert.equal(pickPairedWorktree(envs[1], worktrees, '')?.id, 'wt-2')
+  assert.equal(pickPairedWorktree(envs[1], worktrees, 'master')?.id, 'wt-1')
+  assert.equal(pickPairedWorktree(envs[1], worktrees, 'MAIN-SRV')?.id, 'wt-2')
+  assert.equal(pickPairedWorktree(envs[1], worktrees, 'nonexistent'), null)
 })

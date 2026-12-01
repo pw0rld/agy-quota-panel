@@ -337,13 +337,13 @@ test('auto mode uses terminal when remote workspace exists, falls back to ssh, a
     settings: { transport: 'auto', sshTarget: '' },
     workspaces: [{ id: 'local-1', kind: 'folder', name: 'laptop', path: '/Users/me/work', branch: null, hostId: 'local' }]
   })
-  const workerNoTarget = createQuotaWorker(neitherMock.orca, { pollMs: 1 })
+  const workerNoTarget = createQuotaWorker(neitherMock.orca, { pollMs: 1, orcaCli: false })
   t.after(() => workerNoTarget.deactivate())
   await flushMicrotasks()
   await workerNoTarget.deactivate()
   const errState = neitherMock.storage.get('quota-state') as QuotaState
   assert.match(errState.error ?? '', /SSH 目标主机/)
-  assert.match(errState.error ?? '', /工作区/)
+  assert.match(errState.error ?? '', /远程/)
 })
 
 test('settings.onDidChange filters by key and schedule() prevents timer leaks on concurrent calls', async (t) => {
@@ -624,13 +624,13 @@ test('worker safely handles undefined workspace.list and settings.get results', 
   }
   mockOrca.orca.settings.get = async () => undefined as never
 
-  const worker = createQuotaWorker(mockOrca.orca, { pollMs: 1 })
+  const worker = createQuotaWorker(mockOrca.orca, { pollMs: 1, orcaCli: false })
   t.after(() => worker.deactivate())
   await flushMicrotasks()
   await worker.deactivate()
 
   const state = mockOrca.storage.get('quota-state') as QuotaState
-  assert.match(state.error ?? '', /没有找到远程主机上的工作区/)
+  assert.match(state.error ?? '', /没有找到远程工作区或已配对的远程 Orca 服务器/)
   assert.doesNotMatch(state.error ?? '', /Cannot read properties of undefined/)
 })
 
@@ -768,4 +768,186 @@ test('worker skips automatic startup/stale refresh in orca plugin check mode so 
     assert.ok(!mockOrca.hostCalls.some((c) => c.method === 'workspace.list'), `scenario=${name} no workspace.list`)
     await worker.deactivate()
   }
+})
+
+test('auto mode zero-config discovers paired Remote Orca Server, skips offline server, and closes remote terminal', async (t) => {
+  const cliCalls: Array<readonly string[]> = []
+  const mockOrca = createMockOrca({
+    settings: { transport: 'auto', sshTarget: '' },
+    workspaces: [{ id: 'local-1', kind: 'folder', name: 'mac', path: '/Users/me/proj', branch: null, hostId: 'local' }]
+  })
+
+  const worker = createQuotaWorker(mockOrca.orca, {
+    pollMs: 1,
+    async orcaCli(args) {
+      cliCalls.push(args)
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return {
+          ok: true,
+          result: {
+            environments: [
+              { id: 'env-offline', name: 'offline-srv', lastUsedAt: 900 },
+              { id: 'env-live', name: 'teenet-srv', lastUsedAt: 800 }
+            ]
+          }
+        }
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        const envId = args[args.indexOf('--environment') + 1]
+        if (envId === 'env-offline') {
+          throw new Error('Runtime unavailable')
+        }
+        return {
+          ok: true,
+          result: {
+            worktrees: [
+              { id: 'repo::/srv/master', displayName: 'master', path: '/srv/master', lastActivityAt: 100 },
+              {
+                id: 'repo::/srv/otherwork',
+                identity: { key: 'wt2:local:abc' },
+                displayName: 'otherwork',
+                path: '/srv/otherwork',
+                lastActivityAt: 500
+              }
+            ]
+          }
+        }
+      }
+      if (args[0] === 'terminal' && args[1] === 'create') {
+        return { ok: true, result: { terminal: { handle: 'term_remote_1' } } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        return {
+          ok: true,
+          result: { terminal: { handle: 'term_remote_1', status: 'running', tail: makeFrame(sampleReport) } }
+        }
+      }
+      if (args[0] === 'terminal' && args[1] === 'close') {
+        return { ok: true, result: { close: { handle: 'term_remote_1', closeMode: 'tab' } } }
+      }
+      throw new Error(`Unexpected orcaCli args: ${args.join(' ')}`)
+    }
+  })
+  t.after(() => worker.deactivate())
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  await worker.deactivate()
+
+  const state = mockOrca.storage.get('quota-state') as QuotaState
+  assert.equal(state.error, null)
+  assert.equal(state.source, 'teenet-srv · otherwork')
+  assert.deepEqual(state.report, sampleReport)
+
+  const createArgs = cliCalls.find((c) => c[0] === 'terminal' && c[1] === 'create') ?? []
+  assert.ok(createArgs.includes('identity:wt2:local:abc'))
+  assert.ok(createArgs.includes('env-live'))
+  const closeArgs = cliCalls.find((c) => c[0] === 'terminal' && c[1] === 'close') ?? []
+  assert.ok(closeArgs.includes('term_remote_1'))
+  assert.ok(closeArgs.includes('--tab'))
+})
+
+test('paired server skips command-not-found (127) to next server, and falls back to sshTarget if all paired servers fail', async (t) => {
+  const closedHandles: string[] = []
+  const mockOrca = createMockOrca({
+    settings: { transport: 'auto', sshTarget: '' },
+    workspaces: []
+  })
+  const worker = createQuotaWorker(mockOrca.orca, {
+    pollMs: 1,
+    async orcaCli(args) {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return {
+          ok: true,
+          result: {
+            environments: [
+              { id: 'env-1', name: 'no-agy-srv', lastUsedAt: 200 },
+              { id: 'env-2', name: 'agy-srv', lastUsedAt: 100 }
+            ]
+          }
+        }
+      }
+      const envId = args[args.indexOf('--environment') + 1]
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { ok: true, result: { worktrees: [{ id: `wt-${envId}`, displayName: 'main', path: '/srv/app' }] } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'create') {
+        return { ok: true, result: { terminal: { handle: `term_${envId}` } } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        if (envId === 'env-1') {
+          return {
+            ok: true,
+            result: { terminal: { status: 'running', tail: ['sh: agy-usage: not found', '@@AGY-USAGE-EXIT:127@@'] } }
+          }
+        }
+        return { ok: true, result: { terminal: { status: 'running', tail: makeFrame(sampleReport) } } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'close') {
+        closedHandles.push(args[args.indexOf('--terminal') + 1] ?? '')
+        return { ok: true, result: {} }
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    }
+  })
+  t.after(() => worker.deactivate())
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  await worker.deactivate()
+
+  const state = mockOrca.storage.get('quota-state') as QuotaState
+  assert.equal(state.error, null)
+  assert.equal(state.source, 'agy-srv · main')
+  assert.deepEqual(closedHandles, ['term_env-1', 'term_env-2'])
+
+  // When all paired servers fail and sshTarget is configured, auto mode falls back to sshTarget.
+  const fallbackMock = createMockOrca({
+    settings: { transport: 'auto', sshTarget: 'backup-ssh' },
+    workspaces: []
+  })
+  const fallbackWorker = createQuotaWorker(fallbackMock.orca, {
+    pollMs: 1,
+    async orcaCli(args) {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return { ok: true, result: { environments: [{ id: 'env-down', name: 'down-srv' }] } }
+      }
+      throw new Error('Server unreachable')
+    },
+    execFile(_file, _args, _opts, cb) {
+      cb(null, makeFrame(sampleReport).join('\n'), '')
+    }
+  })
+  t.after(() => fallbackWorker.deactivate())
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  await fallbackWorker.deactivate()
+  assert.equal((fallbackMock.storage.get('quota-state') as QuotaState).source, 'SSH:backup-ssh')
+})
+
+test('deactivate aborts in-flight paired server terminal polling and closes remote terminal', async (t) => {
+  const closedHandles: string[] = []
+  const mockOrca = createMockOrca({ settings: { transport: 'auto', sshTarget: '' }, workspaces: [] })
+  const worker = createQuotaWorker(mockOrca.orca, {
+    pollMs: 30,
+    readTimeoutMs: 60_000,
+    async orcaCli(args) {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return { ok: true, result: { environments: [{ id: 'env-1', name: 'srv-1' }] } }
+      }
+      if (args[0] === 'worktree' && args[1] === 'list') {
+        return { ok: true, result: { worktrees: [{ id: 'wt-1', displayName: 'otherwork', path: '/srv/otherwork' }] } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'create') {
+        return { ok: true, result: { terminal: { handle: 'term_inflight' } } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'read') {
+        return { ok: true, result: { terminal: { status: 'running', tail: ['still running...'] } } }
+      }
+      if (args[0] === 'terminal' && args[1] === 'close') {
+        closedHandles.push(args[args.indexOf('--terminal') + 1] ?? '')
+        return { ok: true, result: {} }
+      }
+      throw new Error(`Unexpected args: ${args.join(' ')}`)
+    }
+  })
+  t.after(() => worker.deactivate())
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  await worker.deactivate()
+  assert.ok(closedHandles.includes('term_inflight'))
 })
