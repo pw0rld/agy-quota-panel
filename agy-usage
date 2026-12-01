@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Show the remaining AGY quota for each profile created by agy-profile.
+
+Usage:
+  agy-usage [PROFILE ...]            human-readable table
+  agy-usage --json [PROFILE ...]     machine-readable JSON (schema 1)
+  agy-usage --framed [PROFILE ...]   JSON as base64 between markers, for reading
+                                     it back out of a terminal (the Orca panel)
+
+Without profile names it queries every folder in $AGY_PROFILE_ROOT
+(default ~/.agy-profiles). It only runs the `/usage` slash command, which
+reports quota and does not send a model prompt.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import base64
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+
+LAUNCHER = Path(__file__).resolve().with_name("agy-profile")
+PROFILE_ROOT = Path(os.environ.get("AGY_PROFILE_ROOT") or (Path.home() / ".agy-profiles"))
+PROFILE_RE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*")
+USAGE_ARGS = ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s",
+              "--log-file", os.devnull]
+TIMEOUT_SECONDS = 40
+FRAME_BEGIN = "@@AGY-USAGE-BEGIN@@"
+FRAME_END = "@@AGY-USAGE-END@@"
+FRAME_WIDTH = 48
+SIGNED_OUT_RE = re.compile(
+    r"\bUNAUTHENTICATED\b|\b401\b|\bnot (?:signed|logged) in\b|\bsign in\b|\blog ?in\b|(?<!\S)--login\b",
+    re.IGNORECASE,
+)
+
+
+def failure(profile, kind, message):
+    return {"profile": profile, "ok": False, "errorKind": kind,
+            "error": (message or "").strip()[:300] or None, "groups": []}
+
+
+def json_lines(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                yield value
+
+
+def parse_bucket(bucket):
+    if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+        return None
+    fraction = bucket.get("remaining_fraction")
+    if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(fraction):
+        return None
+    remaining = round(min(1.0, max(0.0, float(fraction))) * 100, 1)
+    name = bucket.get("name") if isinstance(bucket.get("name"), str) else ""
+    name = re.sub(r"\s*limit remaining$", "", name, flags=re.IGNORECASE).strip()
+    window = bucket.get("window") if isinstance(bucket.get("window"), str) else None
+    reset = bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None
+    return {"name": name or window or "", "window": window,
+            "remainingPercent": remaining, "resetTime": reset}
+
+
+def parse_usage(profile, stdout, stderr=""):
+    """Turn `agy -p /usage --output-format json` output into a profile result."""
+    answered_as_prompt = False
+    for payload in json_lines(stdout):
+        status = payload.get("status")
+        command = payload.get("command")
+        if status == "SUCCESS" and isinstance(command, dict) and command.get("name") == "usage":
+            data = command.get("data")
+            groups_in = data.get("groups") if isinstance(data, dict) else None
+            if not isinstance(groups_in, list):
+                return failure(profile, "format_changed", "/usage JSON has no command.data.groups")
+            groups = []
+            saw_disabled = False
+            saw_invalid = False
+            for group in groups_in:
+                if (
+                    not isinstance(group, dict)
+                    or not isinstance(group.get("name"), str)
+                    or not isinstance(group.get("buckets"), list)
+                ):
+                    saw_invalid = True
+                    continue
+                buckets = []
+                for raw_bucket in group["buckets"]:
+                    if isinstance(raw_bucket, dict) and raw_bucket.get("disabled") is True:
+                        saw_disabled = True
+                        continue
+                    parsed_bucket = parse_bucket(raw_bucket)
+                    if parsed_bucket:
+                        buckets.append(parsed_bucket)
+                    else:
+                        saw_invalid = True
+                if buckets:
+                    groups.append({"name": group["name"], "buckets": buckets})
+            if groups_in and not groups and (saw_invalid or not saw_disabled):
+                return failure(profile, "format_changed", "/usage buckets have no remaining_fraction")
+            return {"profile": profile, "ok": True, "errorKind": None, "error": None,
+                    "groups": groups}
+        if status == "ERROR":
+            raw_error = payload.get("error") if isinstance(payload.get("error"), str) else ""
+            message = raw_error.strip()
+            has_error_message = bool(message)
+            if not message and stderr:
+                stderr_lines = stderr.strip().splitlines()
+                message = stderr_lines[-1].strip() if stderr_lines else ""
+            search_text = message if has_error_message else f"{message}\n{stderr}"
+            kind = "signed_out" if SIGNED_OUT_RE.search(search_text) else "error"
+            return failure(profile, kind, message)
+        turns = payload.get("num_turns")
+        if isinstance(turns, int) and turns > 0:
+            answered_as_prompt = True
+    if answered_as_prompt:
+        return failure(profile, "answered_as_prompt",
+                       "agy answered /usage as a prompt; update agy before querying again")
+    return None
+
+
+def query_profile(profile):
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true")
+    try:
+        result = subprocess.run([str(LAUNCHER), profile, *USAGE_ARGS], capture_output=True,
+                                text=True, timeout=TIMEOUT_SECONDS, env=env,
+                                stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return failure(profile, "timeout", f"/usage did not answer within {TIMEOUT_SECONDS}s")
+    except OSError as error:
+        return failure(profile, "launcher_missing", f"{LAUNCHER}: {error.strerror}")
+
+    parsed = parse_usage(profile, result.stdout, result.stderr)
+    if parsed:
+        if not parsed["ok"] and not parsed["error"] and result.returncode != 0:
+            parsed["error"] = f"agy exited with code {result.returncode}"
+        return parsed
+    detail = (result.stderr.strip().splitlines() or result.stdout.strip().splitlines() or [""])[-1]
+    kind = "signed_out" if SIGNED_OUT_RE.search(result.stderr + result.stdout) else "error"
+    return failure(profile, kind, detail or f"agy exited with code {result.returncode}")
+
+
+def discover_profiles():
+    try:
+        return sorted(p.name for p in PROFILE_ROOT.iterdir()
+                      if p.is_dir() and PROFILE_RE.fullmatch(p.name))
+    except OSError:
+        return []
+
+
+def build_report(profiles):
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(profiles)))) as pool:
+        results = list(pool.map(query_profile, profiles))
+    return {"schema": 1, "host": socket.gethostname(),
+            "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "profiles": results}
+
+
+def frame(report):
+    encoded = base64.b64encode(json.dumps(report, ensure_ascii=False).encode()).decode()
+    chunks = [encoded[i:i + FRAME_WIDTH] for i in range(0, len(encoded), FRAME_WIDTH)]
+    return "\n".join([FRAME_BEGIN, *chunks, FRAME_END])
+
+
+ERROR_HINTS = {
+    "signed_out": "未登录或登录已过期，请运行 agy-profile {profile} 重新登录。",
+    "timeout": "查询超时。",
+    "launcher_missing": "找不到 agy-profile 启动脚本。",
+    "format_changed": "agy 的 /usage 输出格式变了，需要更新本脚本。",
+    "answered_as_prompt": "这个版本的 agy 把 /usage 当成了提示词，已停止查询，请先升级 agy。",
+}
+
+
+def local_time(iso):
+    if not iso:
+        return "—"
+    normalized = iso[:-1] + "+00:00" if iso.endswith(("Z", "z")) else iso
+    normalized = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), normalized)
+    try:
+        moment = datetime.fromisoformat(normalized)
+    except ValueError:
+        return iso
+    return moment.astimezone().strftime("%m-%d %H:%M")
+
+
+def print_table(report):
+    for item in report["profiles"]:
+        print(f"\n{item['profile']}")
+        if not item["ok"]:
+            hint = ERROR_HINTS.get(item["errorKind"], "无法读取额度。")
+            print("  " + hint.format(profile=item["profile"]))
+            if item["error"]:
+                print(f"  （{item['error']}）")
+            continue
+        for group in item["groups"]:
+            for bucket in group["buckets"]:
+                print(f"  {group['name']} · {bucket['name']} · 剩余 "
+                      f"{bucket['remainingPercent']:g}% · 重置 {local_time(bucket['resetTime'])}")
+
+
+def main(argv):
+    mode = "table"
+    names = []
+    for arg in argv:
+        if arg in ("--json", "--framed"):
+            mode = arg[2:]
+        elif arg in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        elif arg.startswith("-"):
+            print(f"未知参数: {arg}。运行 agy-usage --help 查看用法。", file=sys.stderr)
+            return 2
+        else:
+            names.append(arg)
+
+    explicit_names = list(dict.fromkeys(names))
+    if any(not PROFILE_RE.fullmatch(profile) for profile in explicit_names):
+        print("账号别名只能包含字母、数字、下划线和连字符，且不能以连字符开头。", file=sys.stderr)
+        return 2
+    if explicit_names:
+        missing = [profile for profile in explicit_names if not (PROFILE_ROOT / profile).is_dir()]
+        if missing:
+            print(
+                f"{PROFILE_ROOT} 下找不到账号目录：{', '.join(missing)}。请先运行 agy-profile <账号> 登录创建。",
+                file=sys.stderr,
+            )
+            return 2
+        profiles = explicit_names
+    else:
+        profiles = discover_profiles()
+
+    if not profiles:
+        print(f"{PROFILE_ROOT} 下没有账号目录。", file=sys.stderr)
+        return 2
+
+    report = build_report(profiles)
+    if mode == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif mode == "framed":
+        print(frame(report))
+    else:
+        print_table(report)
+    return 0 if all(item["ok"] for item in report["profiles"]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

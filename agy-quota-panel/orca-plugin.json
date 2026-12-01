@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 2,
+  "id": "agy-quota-panel",
+  "name": "AGY 额度",
+  "version": "0.1.0",
+  "description": "侧边栏显示服务器上每个 agy-profile 账号的剩余额度和重置时间，状态栏显示概要。",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agy-quota-panel",
+        "title": "AGY 额度",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agyQuota.refresh",
+        "title": "AGY 额度：立即刷新"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "agy-quota",
+        "text": "AGY —",
+        "icon": "gauge",
+        "tooltip": "AGY 额度：点击刷新",
+        "command": "agyQuota.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "transport",
+        "title": "读取方式",
+        "description": "自动：优先在 Orca 远程工作区里开后台终端，找不到远程工作区且填了 SSH 目标主机时改用 SSH。Orca 终端：在服务器工作区里开后台终端。SSH：在运行 Orca 的电脑上通过 ssh 目标主机执行命令。本机命令：直接在运行 Orca 的电脑上执行自定义命令。",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "orca-terminal", "ssh", "local-command"],
+        "enumLabels": [
+          "自动（优先 Orca 终端，回退 SSH）",
+          "Orca 终端（服务器上的工作区）",
+          "SSH（本机执行 ssh）",
+          "本机命令"
+        ]
+      },
+      {
+        "key": "sshTarget",
+        "title": "SSH 目标主机",
+        "description": "SSH 方式（或自动方式找不到远程工作区时）使用的 SSH 主机别名或 user@host，例如 my-server 或 root@1.2.3.4。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 my-server 或 user@host",
+        "maxLength": 200
+      },
+      {
+        "key": "command",
+        "title": "命令",
+        "description": "输出 agy-usage --framed 或 --json 结果的命令。Orca 终端与 SSH 方式会自动把 ~/.local/bin 加入 PATH。",
+        "type": "string",
+        "default": "agy-usage --framed",
+        "maxLength": 500
+      },
+      {
+        "key": "workspaceMatch",
+        "title": "工作区匹配",
+        "description": "Orca 终端或自动方式下，在名称、路径或主机 ID 包含这段文字的第一个工作区里运行（可匹配本地工作区）。留空则优先选 ssh: 远程工作区，其次 runtime: 工作区。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 otherwork",
+        "maxLength": 200
+      },
+      {
+        "key": "refreshMinutes",
+        "title": "自动刷新间隔（分钟）",
+        "type": "integer",
+        "default": 10,
+        "minimum": 2,
+        "maximum": 120
+      },
+      {
+        "key": "warnBelow",
+        "title": "低于多少百分比标黄",
+        "type": "integer",
+        "default": 20,
+        "minimum": 1,
+        "maximum": 99
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "terminal:read" }
+  ]
+}

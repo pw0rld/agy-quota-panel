@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    ''|-*|*[!a-zA-Z0-9_-]*)
+        printf 'Usage: %s PROFILE [agy options...]\n' "$0" >&2
+        exit 2
+        ;;
+esac
+
+profile=$1
+shift
+profile_root="${AGY_PROFILE_ROOT:-$HOME/.agy-profiles}"
+profile_home="$profile_root/$profile"
+agy_bin="${AGY_PROFILE_BIN:-/usr/local/bin/agy}"
+
+umask 077
+mkdir -p -- "$profile_home/.gemini"
+
+# Scope AGY's configuration and credentials to this profile.
+export HOME="$profile_home"
+export GEMINI_HOME="$profile_home/.gemini"
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null
+export XDG_CONFIG_HOME="$profile_home/.config"
+export XDG_DATA_HOME="$profile_home/.local/share"
+export XDG_STATE_HOME="$profile_home/.local/state"
+export XDG_CACHE_HOME="$profile_home/.cache"
+
+exec "$agy_bin" "$@"
